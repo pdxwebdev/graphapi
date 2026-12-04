@@ -22,6 +22,7 @@ import os
 import time
 
 import requests
+from pymongo.errors import DuplicateKeyError
 from bitcoin.wallet import P2PKHBitcoinAddress
 from tornado.httpclient import HTTPRequest
 
@@ -129,6 +130,13 @@ class GraphRIDWalletHandler(BaseGraphHandler):
         if amount_needed:
             amount_needed = float(amount_needed)
 
+        limit_raw = self.get_query_argument("limit", "")
+        try:
+            limit = int(limit_raw) if limit_raw else CHAIN.MAX_INPUTS
+        except ValueError:
+            limit = CHAIN.MAX_INPUTS
+        limit = max(1, min(limit, 100000))
+
         if method == "new":
             started = time.perf_counter()
             tagged = None
@@ -138,7 +146,7 @@ class GraphRIDWalletHandler(BaseGraphHandler):
                     tagged = await loader(
                         address,
                         amount_needed=amount_needed,
-                        max_utxos=CHAIN.MAX_INPUTS,
+                        max_utxos=limit,
                     )
                 except Exception:
                     tagged = None
@@ -147,8 +155,17 @@ class GraphRIDWalletHandler(BaseGraphHandler):
                 spendable = await self._spendable_utxos(
                     address, tagged.get("unspent_utxos") or []
                 )
+                spendable = spendable[:limit]
+                (
+                    pending_balance,
+                    unspent_mempool_txns,
+                    _,
+                ) = await self._mempool_for_address(address)
+                unspent_mempool_txns = await self._spendable_utxos(
+                    address, unspent_mempool_txns
+                )
                 wallet = {
-                    "pending_balance": "0.00000000",
+                    "pending_balance": "{0:.8f}".format(pending_balance),
                     "chain_balance": "{0:.8f}".format(tagged["balance"]),
                     "balance": "{0:.8f}".format(tagged["balance"]),
                     "max_transferable_value": "{0:.8f}".format(
@@ -156,10 +173,98 @@ class GraphRIDWalletHandler(BaseGraphHandler):
                     ),
                     "processing_time_seconds": "{0:.2f}".format(elapsed),
                     "unspent_transactions": spendable,
-                    "unspent_mempool_txns": [],
+                    "unspent_mempool_txns": unspent_mempool_txns,
                 }
                 return self.render_as_json(wallet, indent=4)
 
+        start_time = time.perf_counter()
+        (
+            pending_balance,
+            unspent_mempool_txns,
+            wallet_addresses,
+        ) = await self._mempool_for_address(address)
+
+        # method=new uses get_unspent_outputs for both spend (amount_needed)
+        # and display (amount_needed=0) polls. Display hits wallet_unspent_cache
+        # when valid and otherwise selects/warms the cache so max_transferable
+        # is never left at 0 while the wallet has spendable coins.
+        # get_wallet_balance / get_unspent_outputs already sum the full KEL.
+        if method != "new" and not amount_needed:
+            balance_task = asyncio.create_task(
+                self.config.BU.get_wallet_balance(address)
+            )
+            max_parts = await asyncio.gather(
+                *[
+                    self.config.BU.get_cached_max_transferable_value(a)
+                    for a in wallet_addresses
+                ]
+            )
+            balance = await balance_task
+            max_transferable_value = float(sum(float(m or 0.0) for m in max_parts))
+            unspent_txns = []
+        elif method == "new":
+            self.config.app_log.info("Using NEW method for UTXOs.")
+            # get_unspent_outputs also resolves balance via wallet_balance_cache.
+            result = await self.config.BU.get_unspent_outputs(
+                address,
+                amount_needed=amount_needed,
+                min_value=0,
+                max_utxos=limit,
+            )
+            unspent_txns = result["unspent_utxos"][:limit]
+            max_transferable_value = result["max_transferable_value"]
+            balance = result.get("balance")
+            if balance is None:
+                balance = await self.config.BU.get_wallet_balance(address)
+        else:
+            self.config.app_log.info("Using OLD method for UTXOs.")
+            balance_task = asyncio.create_task(
+                self.config.BU.get_wallet_balance(address)
+            )
+            unspent_txns = []
+            seen_ids = set()
+            for kel_addr in wallet_addresses:
+                async for (
+                    x
+                ) in self.config.BU.get_wallet_unspent_transactions_for_spending(
+                    kel_addr,
+                    inc_mempool=True,
+                    amount_needed=amount_needed,
+                    limit=limit,
+                ):
+                    uid = x.get("id")
+                    if uid and uid in seen_ids:
+                        continue
+                    if uid:
+                        seen_ids.add(uid)
+                    unspent_txns.append(x)
+                    if len(unspent_txns) >= limit:
+                        break
+                if len(unspent_txns) >= limit:
+                    break
+            balance = await balance_task
+            max_transferable_value = 0
+
+        end_time = time.perf_counter()
+        elapsed_time = end_time - start_time
+
+        unspent_txns = await self._spendable_utxos(address, unspent_txns)
+        unspent_txns = unspent_txns[:limit]
+        unspent_mempool_txns = await self._spendable_utxos(
+            address, unspent_mempool_txns
+        )
+        wallet = {
+            "pending_balance": "{0:.8f}".format(pending_balance),
+            "chain_balance": "{0:.8f}".format(balance),
+            "balance": "{0:.8f}".format(balance),
+            "max_transferable_value": "{0:.8f}".format(max_transferable_value),
+            "processing_time_seconds": "{0:.2f}".format(elapsed_time),
+            "unspent_transactions": unspent_txns,
+            "unspent_mempool_txns": unspent_mempool_txns,
+        }
+        self.render_as_json(wallet, indent=4)
+
+    async def _mempool_for_address(self, address):
         from yadacoin.core.keyeventlog import KeyEventLog
 
         try:
@@ -170,16 +275,12 @@ class GraphRIDWalletHandler(BaseGraphHandler):
             kel_addresses = frozenset({address})
         if not kel_addresses:
             kel_addresses = frozenset({address})
-        # Full KEL identity: pending mempool credits may land on any entry address.
         wallet_addresses = set(kel_addresses)
         wallet_addresses.add(address)
 
         mempool_txns = self.config.mongo.async_db.miner_transactions.find(
             {"outputs.to": {"$in": list(wallet_addresses)}}
         )
-
-        start_time = time.perf_counter()
-
         pending_used_inputs = {}
         pending_balance = 0
         unspent_mempool_txns = {}
@@ -217,87 +318,11 @@ class GraphRIDWalletHandler(BaseGraphHandler):
                     "outputs": matching_outputs,
                 }
 
-        # Mempool UTXOs also cannot exceed the per-txn input limit.
-        unspent_mempool_txns = list(unspent_mempool_txns.values())[: CHAIN.MAX_INPUTS]
-
-        # method=new uses get_unspent_outputs for both spend (amount_needed)
-        # and display (amount_needed=0) polls. Display hits wallet_unspent_cache
-        # when valid and otherwise selects/warms the cache so max_transferable
-        # is never left at 0 while the wallet has spendable coins.
-        # get_wallet_balance / get_unspent_outputs already sum the full KEL.
-        if method != "new" and not amount_needed:
-            balance_task = asyncio.create_task(
-                self.config.BU.get_wallet_balance(address)
-            )
-            max_parts = await asyncio.gather(
-                *[
-                    self.config.BU.get_cached_max_transferable_value(a)
-                    for a in wallet_addresses
-                ]
-            )
-            balance = await balance_task
-            max_transferable_value = float(sum(float(m or 0.0) for m in max_parts))
-            unspent_txns = []
-        elif method == "new":
-            self.config.app_log.info("Using NEW method for UTXOs.")
-            # get_unspent_outputs also resolves balance via wallet_balance_cache.
-            result = await self.config.BU.get_unspent_outputs(
-                address,
-                amount_needed=amount_needed,
-                min_value=0,
-                max_utxos=CHAIN.MAX_INPUTS,
-            )
-            unspent_txns = result["unspent_utxos"][: CHAIN.MAX_INPUTS]
-            max_transferable_value = result["max_transferable_value"]
-            balance = result.get("balance")
-            if balance is None:
-                balance = await self.config.BU.get_wallet_balance(address)
-        else:
-            self.config.app_log.info("Using OLD method for UTXOs.")
-            balance_task = asyncio.create_task(
-                self.config.BU.get_wallet_balance(address)
-            )
-            unspent_txns = []
-            seen_ids = set()
-            for kel_addr in wallet_addresses:
-                async for (
-                    x
-                ) in self.config.BU.get_wallet_unspent_transactions_for_spending(
-                    kel_addr,
-                    inc_mempool=True,
-                    amount_needed=amount_needed,
-                    limit=CHAIN.MAX_INPUTS,
-                ):
-                    uid = x.get("id")
-                    if uid and uid in seen_ids:
-                        continue
-                    if uid:
-                        seen_ids.add(uid)
-                    unspent_txns.append(x)
-                    if len(unspent_txns) >= CHAIN.MAX_INPUTS:
-                        break
-                if len(unspent_txns) >= CHAIN.MAX_INPUTS:
-                    break
-            balance = await balance_task
-            max_transferable_value = 0
-
-        end_time = time.perf_counter()
-        elapsed_time = end_time - start_time
-
-        unspent_txns = await self._spendable_utxos(address, unspent_txns)
-        unspent_mempool_txns = await self._spendable_utxos(
-            address, unspent_mempool_txns
+        return (
+            pending_balance,
+            list(unspent_mempool_txns.values())[: CHAIN.MAX_INPUTS],
+            wallet_addresses,
         )
-        wallet = {
-            "pending_balance": "{0:.8f}".format(pending_balance),
-            "chain_balance": "{0:.8f}".format(balance),
-            "balance": "{0:.8f}".format(balance),
-            "max_transferable_value": "{0:.8f}".format(max_transferable_value),
-            "processing_time_seconds": "{0:.2f}".format(elapsed_time),
-            "unspent_transactions": unspent_txns,
-            "unspent_mempool_txns": unspent_mempool_txns,
-        }
-        self.render_as_json(wallet, indent=4)
 
     async def _spendable_utxos(self, address, utxos):
         if not utxos:
@@ -378,6 +403,35 @@ class GraphTransactionHandler(BaseGraphHandler):
                         "message": "Coinbase transactions cannot be submitted externally.",
                     }
                 )
+        for index, txn in enumerate(item_txns):
+            if not isinstance(txn.public_key, str) or not txn.public_key:
+                self.set_status(400)
+                return self.render_as_json(
+                    {
+                        "status": False,
+                        "message": "Transaction is missing public_key.",
+                        "exception": "InvalidTransactionException",
+                        "index": index,
+                        "id": txn.transaction_signature,
+                    }
+                )
+        seen_input_ids = set()
+        duplicate_input_ids = set()
+        for txn in item_txns:
+            for input_item in txn.inputs:
+                if input_item.id in seen_input_ids:
+                    duplicate_input_ids.add(input_item.id)
+                seen_input_ids.add(input_item.id)
+        if duplicate_input_ids:
+            self.set_status(400)
+            return self.render_as_json(
+                {
+                    "status": False,
+                    "message": "Duplicate input ids across submitted transactions.",
+                    "exception": "DuplicateInputException",
+                    "duplicate_input_ids": sorted(duplicate_input_ids),
+                }
+            )
         if (
             self.config.LatestBlock.block.index + 1
             >= CHAIN.ALLOW_SAME_BLOCK_SPENDING_FORK
@@ -405,10 +459,6 @@ class GraphTransactionHandler(BaseGraphHandler):
                     check_branch_announcement=True,
                     check_credential_announcement=True,
                 )
-
-                if transaction.are_kel_fields_populated():
-                    if await transaction.is_already_in_mempool():
-                        raise KELException("Duplicate Key Event found in mempool.")
 
                 # Enforce one takedown per target transaction_id.
                 from yadacoin.core.contenttakedown import ContentTakedownAnnouncement
@@ -671,7 +721,15 @@ class GraphTransactionHandler(BaseGraphHandler):
                 for rid, stream in websocket_group_streams[x.requested_rid].items():
                     await stream.write_params("newtxn", {"transaction": x.to_dict()})
 
-            await self.config.mongo.async_db.miner_transactions.insert_one(x.to_dict())
+            try:
+                await self.config.mongo.async_db.miner_transactions.insert_one(
+                    x.to_dict()
+                )
+            except DuplicateKeyError:
+                self.config.app_log.warning(
+                    "graphapi: KEL slot already occupied, not storing %s",
+                    x.transaction_signature,
+                )
 
         if "node" in self.config.modes and transactions:
             payload = (
