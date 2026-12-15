@@ -360,7 +360,12 @@ class GraphTransactionHandler(BaseGraphHandler):
         ]
         mempool_txns = [Transaction.from_dict(txn) for txn in mempool_items]
         item_txns = [Transaction.from_dict(txn) for txn in items]
-        from plugins.operator.setup import note_password_inception
+        try:
+            from plugins.operator.setup import note_password_inception
+        except Exception:
+
+            def note_password_inception(config, txn):
+                return None
 
         for txn in item_txns:
             note_password_inception(self.config, txn)
